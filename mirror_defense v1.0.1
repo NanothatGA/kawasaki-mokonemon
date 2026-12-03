@@ -1,0 +1,181 @@
+import socket
+import threading
+import logging
+import time
+import os
+from datetime import datetime
+
+# Configuration de la journalisation fichier
+logging.basicConfig(
+    filename="karate_mirror_audit.log",
+    level=logging.INFO,
+    format="%(asctime)s - [ALERTE MIROIR] - %(message)s"
+)
+
+SIGNATURES_SUSPECTES = [
+    b"<script>",
+    b"UNION SELECT",
+    b"../",
+    b"eval(",
+    b"/etc/passwd"
+]
+
+class EffetMiroirKarate:
+    def __init__(self, host: str = "127.0.0.1", port: int = 8888, ban_duration: int = 60, max_strikes: int = 2):
+        self.host = host
+        self.port = port
+        self.ban_duration = ban_duration
+        self.max_strikes = max_strikes
+
+        self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+        # État thread-safe du bouclier
+        self.lock = threading.Lock()
+        self.strikes = {}          # {ip: nombre_infractions}
+        self.blacklist = {}        # {ip: timestamp_expiration}
+        self.recent_events = []    # Historique des 8 derniers événements
+        self.stats = {"total": 0, "mirrored": 0, "blocked": 0}
+        self.running = True
+
+    def log_console_event(self, level: str, ip: str, detail: str):
+        horodatage = datetime.now().strftime("%H:%M:%S")
+        ligne = f"[{horodatage}] [{level}] {ip} -> {detail}"
+        with self.lock:
+            self.recent_events.append(ligne)
+            if len(self.recent_events) > 8:
+                self.recent_events.pop(0)
+
+    def est_banni(self, ip: str) -> tuple[bool, int]:
+        with self.lock:
+            if ip in self.blacklist:
+                restant = int(self.blacklist[ip] - time.time())
+                if restant > 0:
+                    return True, restant
+                else:
+                    # Expiration du bannissement
+                    del self.blacklist[ip]
+                    self.strikes[ip] = 0
+                    return False, 0
+            return False, 0
+
+    def enregistrer_infraction(self, ip: str) -> tuple[bool, int]:
+        with self.lock:
+            self.strikes[ip] = self.strikes.get(ip, 0) + 1
+            count = self.strikes[ip]
+            if count >= self.max_strikes:
+                self.blacklist[ip] = time.time() + self.ban_duration
+                return True, count
+            return False, count
+
+    def analyser_et_refleter(self, client_socket: socket.socket, addr: tuple):
+        ip_source, port_source = addr
+        with self.lock:
+            self.stats["total"] += 1
+
+        try:
+            # 1. Vérification immédiate en liste noire
+            banni, temps_restant = self.est_banni(ip_source)
+            if banni:
+                with self.lock:
+                    self.stats["blocked"] += 1
+                self.log_console_event("BAN-DROP", ip_source, f"Connexion rejetée ({temps_restant}s restantes)")
+                reponse_ban = (
+                    b"HTTP/1.1 429 Too Many Requests\r\n"
+                    b"X-Defense-Mode: Karate-Blacklist-Active\r\n"
+                    b"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+                    f"[ACCES BLOQUE] IP bannie temporairement ({temps_restant}s restantes).".encode("utf-8")
+                )
+                client_socket.sendall(reponse_ban)
+                return
+
+            donnees = client_socket.recv(4096)
+            if not donnees:
+                return
+
+            # 2. Analyse des signatures offensives
+            est_malveillant = any(sig in donnees for sig in SIGNATURES_SUSPECTES)
+
+            if est_malveillant:
+                with self.lock:
+                    self.stats["mirrored"] += 1
+                nouveau_ban, nb_strikes = self.enregistrer_infraction(ip_source)
+
+                logging.info(f"Miroir déclenché sur {ip_source}:{port_source} (Strike {nb_strikes}/{self.max_strikes}) | Payload: {donnees[:100]}")
+
+                if nouveau_ban:
+                    self.log_console_event("BAN-ADD", ip_source, f"Seuil atteint ({nb_strikes}/{self.max_strikes}) -> Banni {self.ban_duration}s")
+                else:
+                    self.log_console_event("MIROIR", ip_source, f"Payload réfléchi (Avertissement {nb_strikes}/{self.max_strikes})")
+
+                reponse_miroir = (
+                    b"HTTP/1.1 403 Forbidden\r\n"
+                    b"X-Defense-Mode: Karate-Mirror-Reflect\r\n"
+                    b"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+                    b"[EFFET MIROIR ACTIF] Charge utile interceptee et renvoyee :\n" + donnees
+                )
+                client_socket.sendall(reponse_miroir)
+            else:
+                self.log_console_event("OK", ip_source, "Requête légitime autorisée")
+                client_socket.sendall(b"HTTP/1.1 200 OK\r\n\r\nStatut: Trafic nominal.")
+
+        except Exception as e:
+            logging.error(f"Erreur sur la session {ip_source}: {e}")
+        finally:
+            client_socket.close()
+
+    def afficher_tableau_de_bord(self):
+        while self.running:
+            now = time.time()
+            with self.lock:
+                # Nettoyage des IP expirées pour l'affichage
+                actifs = {ip: int(exp - now) for ip, exp in self.blacklist.items() if exp > now}
+                total = self.stats["total"]
+                mirrored = self.stats["mirrored"]
+                blocked = self.stats["blocked"]
+                events = list(self.recent_events)
+
+            os.system("cls" if os.name == "nt" else "clear")
+            print("=" * 72)
+            print(f"  BOUCLIER EFFET MIROIR KARATÉ | Écoute: {self.host}:{self.port} | Ban: {self.ban_duration}s")
+            print("=" * 72)
+            print(f"  Requêtes totales : {total:<8} | Réflexions miroir : {mirrored:<8} | Rejets Ban : {blocked}")
+            print("-" * 72)
+            print("  [LISTE NOIRE DYNAMIQUE]")
+            if actifs:
+                for ip, restant in actifs.items():
+                    print(f"   -> {ip:<18} | Temps restant : {restant}s")
+            else:
+                print("   Aucune IP actuellement bannie.")
+            print("-" * 72)
+            print("  [JOURNAL TEMPS RÉEL]")
+            if events:
+                for ev in events:
+                    print(f"   {ev}")
+            else:
+                print("   En attente de trafic...")
+            print("=" * 72)
+            print("  Appuyez sur Ctrl+C pour arrêter le bouclier.")
+            time.sleep(1)
+
+    def demarrer(self):
+        self.server.bind((self.host, self.port))
+        self.server.listen(10)
+
+        ui_thread = threading.Thread(target=self.afficher_tableau_de_bord, daemon=True)
+        ui_thread.start()
+
+        try:
+            while self.running:
+                client, addr = self.server.accept()
+                thread = threading.Thread(target=self.analyser_et_refleter, args=(client, addr), daemon=True)
+                thread.start()
+        except KeyboardInterrupt:
+            self.running = False
+            self.server.close()
+            print("\n[*] Arrêt du bouclier Effet Miroir Karaté.")
+
+if __name__ == "__main__":
+    # ban_duration=60s, max_strikes=2 (banni à la 2e attaque détectée)
+    bouclier = EffetMiroirKarate(ban_duration=60, max_strikes=2)
+    bouclier.demarrer()
